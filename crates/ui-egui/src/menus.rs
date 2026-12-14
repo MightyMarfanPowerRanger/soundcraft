@@ -37,6 +37,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.plugin_close", "Close Plugin Window", "", None),
     ("window.plugin_keep", "Keep Plugin Window", "", None),
     ("window.midi_editor", "MIDI Editor", "Window > MIDI Editor", None),
+    ("window.waveform", "Waveform", "Window > Waveform", None),
     ("window.universe", "Universe", "View > Other Displays > Universe", Some("Alt+7")),
     ("window.video", "Video", "Window > Video", Some("Cmd+9")),
     ("window.video_universe", "Video Universe", "Window > Video Universe", None),
@@ -260,6 +261,16 @@ pub fn tree() -> Vec<MenuNode> {
         insert_path(&mut roots, line);
     }
     insert_path(&mut roots, "Window > Reset Panel Layout");
+    // SoundCraft extension: single-file waveform editing (upstream request #81). Sits in the File
+    // menu right after the Open submenu; the catalog itself stays the incumbent's.
+    insert_path(&mut roots, "File > Open Waveform...");
+    if let Some(file) = roots.iter_mut().find(|n| n.path == "File") {
+        let at = file.children.iter().position(|n| n.path == "File > Open").map_or(file.children.len(), |i| i + 1);
+        if let Some(node) = file.children.iter().position(|n| n.path == "File > Open Waveform...") {
+            let m = file.children.remove(node);
+            file.children.insert(at.min(file.children.len()), m);
+        }
+    }
     // Not in the observed catalog either; Pro Tools lists it right under Identify Sync Point.
     if let Some(clip) = roots.iter_mut().find(|n| n.path == "Clip") {
         let at = clip.children.iter().position(|n| n.path == "Clip > Identify Sync Point").map_or(clip.children.len(), |i| i + 1);
@@ -435,6 +446,7 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
     } else {
         match id {
             Some("setup.preferences") => preferences_menu_enabled(app),
+            Some("window.waveform") => soundcraft_engine::cmd::is_waveform_doc(&app.engine.session()),
             Some(i)
                 if i.starts_with("window.")
                     || i.starts_with("view.mix_section")
@@ -475,6 +487,7 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("view.main_counter") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.main_counter.id() == r),
         Some("window.mix") => app.ui.window == MainWindow::Mix,
         Some("window.edit") => app.ui.window == MainWindow::Edit,
+        Some("window.waveform") => app.ui.window == MainWindow::Waveform,
         Some("window.track_list") => app.ui.show_tracks_list,
         Some("window.clip_list_view") | Some("window.clip_list") => app.ui.show_clip_list,
         Some("window.narrow_mix") => app.ui.narrow_mix,
@@ -586,6 +599,7 @@ const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Event > Tempo Operations > Tempo Operations Window", "window.tempo_ops"),
     ("Event > Time Operations > Time Operations Window", "window.time_ops"),
     ("Event > MIDI Operations > MIDI Operations Window", "window.midi_ops"),
+    ("Window > Waveform", "window.waveform"),
     ("Event > MIDI Real-Time Properties", "window.rtp"),
 ];
 
@@ -740,6 +754,20 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.edit" => {
             app.ui.window = MainWindow::Edit;
             json!({"window": "edit"})
+        }
+        "window.waveform" => {
+            if soundcraft_engine::cmd::is_waveform_doc(app.engine.session()) {
+                app.ui.window = MainWindow::Waveform;
+                json!({"window": "waveform"})
+            } else {
+                app.ui.status = crate::localization::text("No waveform document is open (File › Open Waveform…).").to_owned();
+                let window = match app.ui.window {
+                    MainWindow::Edit => "edit",
+                    MainWindow::Mix => "mix",
+                    MainWindow::Waveform => "waveform",
+                };
+                json!({"window": window})
+            }
         }
         "window.toggle_mix_edit" => {
             if app.ui.mix_separate {

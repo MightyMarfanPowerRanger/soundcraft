@@ -110,6 +110,7 @@ impl SoundApp {
             gesture_acks: VecDeque::new(),
             pending_shots: Vec::new(),
             doc_epoch: 0,
+            waveform_doc_seen: false,
             host_geometry: None,
             last_tick: None,
             clock_offset: std::time::Duration::ZERO,
@@ -195,6 +196,18 @@ impl SoundApp {
         let _language = crate::localization::enter(self.ui.language);
         self.ui.undo_levels = self.ui.undo_levels.clamp(1, 64);
         self.engine.set_history_limit(self.ui.undo_levels);
+        // The Waveform window owns the scratch session `waveform.open` built: follow the session's
+        // flag whichever way the document was opened (menu, dialog, script, control channel) — but
+        // only on change, so Window › Edit still lets the user leave the window with the doc open.
+        let is_waveform = soundcraft_engine::cmd::is_waveform_doc(self.engine.session());
+        if is_waveform != self.waveform_doc_seen {
+            self.waveform_doc_seen = is_waveform;
+            if is_waveform {
+                self.ui.window = MainWindow::Waveform;
+            } else if self.ui.window == MainWindow::Waveform {
+                self.ui.window = MainWindow::Edit;
+            }
+        }
         // A saved state (a hand-edited `ui.json`) can hold more than the menu keeps: keep the newest
         // (the list is newest first) and have the host save the corrected list.
         if self.ui.recent_sessions.len() > crate::dialogs::recent::MAX_RECENT {
@@ -399,6 +412,7 @@ impl SoundApp {
         match if self.ui.mix_separate { MainWindow::Edit } else { self.ui.window } {
             MainWindow::Edit => edit_window::show(self, ui),
             MainWindow::Mix => mix_window::show(self, ui),
+            MainWindow::Waveform => crate::waveform_view::show(self, ui),
         }
         if self.ui.mix_separate {
             mix_window::show_separate(self, &ctx);

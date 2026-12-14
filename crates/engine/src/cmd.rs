@@ -40,7 +40,10 @@ mod video;
 mod view;
 mod view_more;
 mod vst3;
+mod waveform;
 mod zoom_toggle;
+
+pub use waveform::is_waveform_doc;
 
 #[cfg(test)]
 mod panic_probe {
@@ -139,6 +142,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(edit::specs());
         v.extend(edit_more::specs());
         v.extend(view::specs());
+        v.extend(waveform::specs());
         v.extend(track::specs());
         v.extend(clip::specs());
         v.extend(event::specs());

@@ -44,6 +44,7 @@ pub mod toolbar;
 pub mod updates_ui;
 pub mod video_track;
 pub mod waveform;
+pub mod waveform_view;
 pub mod widgets;
 
 use serde_json::{Value, json};
@@ -543,6 +544,10 @@ pub struct SoundApp {
     pending_shots: Vec<control::PendingShot>,
     /// Session identity for screenshot/request binding; changes when the open session is replaced.
     doc_epoch: u64,
+    /// Whether the open session is the Waveform window's scratch document, as of the last logic
+    /// tick. The window follows the flag only on change, so the user can leave the Waveform
+    /// window for the Edit window while the document stays open.
+    waveform_doc_seen: bool,
     /// Fresh viewport geometry from the host's raw input, including hidden logic-only ticks.
     host_geometry: Option<control::CaptureGeometry>,
     /// Monotonic host clock for transport simulation and frame pacing (never the UI input time).

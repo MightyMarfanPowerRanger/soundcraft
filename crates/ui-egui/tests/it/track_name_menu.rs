@@ -94,6 +94,10 @@ fn open_activation_menu(h: &mut Harness<SoundApp>, context_track: Option<TrackId
             let strip = h.get_by_label_contains(&label).rect();
             pos2(strip.center().x, 900.0 - 17.0)
         }
+        MainWindow::Waveform => {
+            let (_, row) = h.state().edit_layout.rows.iter().find(|(track, _)| *track == id.0).unwrap();
+            pos2(row[0] + 60.0, row[1] + 10.0)
+        }
     };
     right_click(h, at);
 }
