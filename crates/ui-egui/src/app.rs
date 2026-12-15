@@ -204,8 +204,14 @@ impl SoundApp {
             self.waveform_doc_seen = is_waveform;
             if is_waveform {
                 self.ui.window = MainWindow::Waveform;
-            } else if self.ui.window == MainWindow::Waveform {
-                self.ui.window = MainWindow::Edit;
+            } else {
+                // Leaving the Waveform document: put the round trip's stashed session back.
+                if self.engine.waveform_restore_pending() {
+                    let _ = self.engine.execute("waveform.restore", &json!({}));
+                }
+                if self.ui.window == MainWindow::Waveform {
+                    self.ui.window = MainWindow::Edit;
+                }
             }
         }
         // A saved state (a hand-edited `ui.json`) can hold more than the menu keeps: keep the newest

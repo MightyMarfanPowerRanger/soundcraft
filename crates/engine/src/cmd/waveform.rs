@@ -57,6 +57,42 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             commit_preview
         ),
+        cmd!(
+            noundo "waveform.save",
+            "Save Waveform",
+            ["File"],
+            None,
+            "{path?, format?: wav|aiff|flac, bit_depth?: 16|24|32f, normalize?: false}",
+            always,
+            save_waveform
+        ),
+        cmd!(
+            noundo "waveform.save_as",
+            "Save Waveform As...",
+            ["File"],
+            None,
+            "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, normalize?: false}",
+            always,
+            save_waveform
+        ),
+        cmd!(
+            noundo "waveform.open_source",
+            "Open Source in Waveform",
+            [],
+            None,
+            "{source: source id (the clip's file opens as a Waveform document; the session returns on waveform.restore)}",
+            always,
+            open_source
+        ),
+        cmd!(
+            noundo "waveform.restore",
+            "Restore Session",
+            [],
+            None,
+            "{}",
+            always,
+            restore
+        ),
     ]
 }
 
@@ -225,4 +261,115 @@ fn commit_preview(e: &mut Engine, p: &Value) -> Result<Value> {
         *ins = None;
     }
     Ok(json!({"rendered": frames, "plugin": plugin}))
+}
+
+/// The original audio path a Waveform document saves back to: the first source that kept one.
+fn doc_path(e: &Engine) -> Option<String> {
+    e.session().sources.iter().map(|s| s.path.as_str()).find(|p| !p.is_empty()).map(str::to_string)
+}
+
+/// Bounce the document back to its file: the whole content, the original format and bit depth,
+/// or the explicit `path`/`format`/`bit_depth` of a Save As. Synchronous, unlike Bounce Mix.
+fn save_waveform(e: &mut Engine, p: &Value) -> Result<Value> {
+    let path = str_param(p, "path")
+        .map(str::to_string)
+        .or_else(|| doc_path(e))
+        .ok_or_else(|| bad("waveform.save", "no original path: pass `path` (Save As)"))?;
+    let ext = std::path::Path::new(&path).extension().and_then(std::ffi::OsStr::to_str).unwrap_or("wav").to_ascii_lowercase();
+    let format_name = str_param(p, "format").unwrap_or(ext.as_str());
+    let format = craft_audio::encode_format_for(format_name).ok_or_else(|| {
+        let supported = craft_audio::ENCODE_EXTENSIONS.join(", ");
+        bad("waveform.save", format!("cannot write `{format_name}` files (supported: {supported}); Save As with one of them"))
+    })?;
+    let bit_depth = match str_param(p, "bit_depth") {
+        Some("16") => craft_audio::BitDepth::Int16,
+        Some("32") | Some("32f") => craft_audio::BitDepth::Float32,
+        _ => match e.session().bit_depth {
+            soundcraft_model::BitDepthSetting::Int16 => craft_audio::BitDepth::Int16,
+            soundcraft_model::BitDepthSetting::Float32 => craft_audio::BitDepth::Float32,
+            _ => craft_audio::BitDepth::Int24,
+        },
+    };
+    let opts = craft_audio::EncodeOptions::new(format).with_bit_depth(bit_depth).with_dither(true);
+    let range = soundcraft_time::Range::new(0, e.session().content_end().max(1));
+    let mut bounce = crate::io::Bounce::new(e.session_arc(), std::path::Path::new(&path), range, &opts, None, bool_or(p, "normalize", false), false)?;
+    let done = loop {
+        match bounce.step(|| true)? {
+            Some(done) => break done,
+            None => {}
+        }
+    };
+    let bytes = crate::io::read_file(&path).map(|b| b.len() as u64).map_err(|err| crate::EngineError::Io(format!("{path}: {err}")))?;
+    let path_text = path.clone();
+    e.mark_clean();
+    Ok(json!({"path": path_text, "bytes": bytes, "peak_db": done.peak_db, "lufs": done.lufs}))
+}
+
+/// The round trip's first half: stash the current (multitrack) session, remember which source
+/// the clip plays, and open that source's file as a Waveform document.
+fn open_source(e: &mut Engine, p: &Value) -> Result<Value> {
+    let source = p
+        .get("source")
+        .and_then(Value::as_u64)
+        .map(soundcraft_model::SourceId)
+        .ok_or_else(|| bad("waveform.open_source", "`source` (id) required"))?;
+    let path = {
+        let s = e.session();
+        let stored = s
+            .source(source)
+            .map(|x| x.path.clone())
+            .filter(|x| !x.is_empty())
+            .ok_or_else(|| bad("waveform.open_source", "the source has no file to open"))?;
+        let session_file = e.path.clone().map(std::path::PathBuf::from).unwrap_or_default();
+        let resolved = crate::io::stored_path(&stored, &session_file).unwrap_or_else(|_| std::path::PathBuf::from(&stored));
+        if !crate::io::file_found(&resolved) {
+            return Err(bad("waveform.open_source", "the source's file is not accessible (unsaved or missing)"));
+        }
+        resolved.to_string_lossy().into_owned()
+    };
+    let stashed = e.session_arc();
+    let session_path = e.path.clone().unwrap_or_default();
+    e.waveform_restore = Some((stashed, source, session_path));
+    let params = json!({"path": path});
+    open_waveform(e, &params)
+}
+
+/// The round trip's second half: put the stashed session back and refresh the edited source
+/// from its file, so the multitrack session hears what the Waveform window saved.
+fn restore(e: &mut Engine, _: &Value) -> Result<Value> {
+    let Some((stashed, source, session_path)) = e.waveform_restore.take() else {
+        return Err(bad("waveform.restore", "nothing to restore"));
+    };
+    let mut s = (*stashed).clone();
+    let rate = s.sample_rate.hz();
+    let stored = s.source(source).map(|x| x.path.clone()).unwrap_or_default();
+    let session_file = std::path::PathBuf::from(&session_path);
+    let path = crate::io::stored_path(&stored, &session_file).unwrap_or_else(|_| std::path::PathBuf::from(&stored));
+    let bytes = crate::io::read_file(&path.to_string_lossy().into_owned())?;
+    let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
+    let (_, buf) = craft_audio::decode(&bytes, ext.as_deref()).map_err(|err| crate::EngineError::Io(format!("{}: {err}", path.display())))?;
+    let mut channels: Vec<Vec<f32>> = buf.channels;
+    if buf.sample_rate != rate {
+        channels = soundcraft_dsp::offline::resample(&channels, buf.sample_rate, rate);
+    }
+    let frames = channels.first().map_or(0, Vec::len);
+    if frames == 0 {
+        return Err(bad("waveform.restore", "the edited file has no audio"));
+    }
+    let audio = std::sync::Arc::new(soundcraft_model::SourceAudio::new(craft_audio::AudioBuffer { sample_rate: rate, channels }));
+    s.pool.insert(source, audio);
+    if let Some(src) = s.sources.iter_mut().find(|x| x.id == source) {
+        src.frames = frames as u64;
+        src.sample_rate = rate;
+    }
+    e.replace_session(s);
+    if !session_path.is_empty() {
+        e.path = Some(session_path);
+    }
+    Ok(json!({"restored": true, "source": source.0, "frames": frames}))
+}
+
+/// `p["key"]` as a bool, or the default.
+fn bool_or(p: &Value, key: &str, default: bool) -> bool {
+    p.get(key).and_then(Value::as_bool).unwrap_or(default)
 }

@@ -231,6 +231,11 @@ pub struct Engine {
     pub journal: std::collections::VecDeque<(String, Value)>,
     /// Path of the session file, if saved.
     pub path: Option<String>,
+    /// The multitrack session stashed while a Waveform-window doc edits one of its sources
+    /// (the "Edit in…" round trip): restored, with that source refreshed, by `waveform.restore`.
+    /// The third field is the session's own file path at stash time (`open_waveform` clears
+    /// `Engine::path`), restored too.
+    waveform_restore: Option<(Arc<Session>, soundcraft_model::SourceId, String)>,
     /// Revision counter; bumps on every document change but zoom/scroll (UI caches key on it).
     pub revision: u64,
     dirty: bool,
@@ -291,6 +296,7 @@ impl Engine {
             transport: TransportStatus::default(),
             journal: std::collections::VecDeque::new(),
             path: None,
+            waveform_restore: None,
             revision: 1,
             dirty: false,
             dirty_at: Cell::new((0, false)),
@@ -428,6 +434,12 @@ impl Engine {
     pub fn mark_clean(&mut self) {
         self.dirty = false;
         self.saved = Arc::clone(&self.doc);
+    }
+
+    /// Whether a Waveform-window document is open over a stashed multitrack session
+    /// (`waveform.open_source`): the UI restores it when leaving the Waveform window.
+    pub fn waveform_restore_pending(&self) -> bool {
+        self.waveform_restore.is_some()
     }
 
     pub fn can_undo(&self) -> bool {

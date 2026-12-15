@@ -271,6 +271,18 @@ pub fn tree() -> Vec<MenuNode> {
             file.children.insert(at.min(file.children.len()), m);
         }
     }
+    // SoundCraft extension: the Waveform document's saves sit with the session saves.
+    insert_path(&mut roots, "File > Save Waveform");
+    insert_path(&mut roots, "File > Save Waveform As...");
+    if let Some(file) = roots.iter_mut().find(|n| n.path == "File") {
+        let at = file.children.iter().position(|n| n.path == "File > Close Session").map_or(file.children.len(), |i| i + 1);
+        for (i, path) in ["File > Save Waveform", "File > Save Waveform As..."].into_iter().enumerate() {
+            if let Some(node) = file.children.iter().position(|n| n.path == path) {
+                let m = file.children.remove(node);
+                file.children.insert((at + i).min(file.children.len()), m);
+            }
+        }
+    }
     // Not in the observed catalog either; Pro Tools lists it right under Identify Sync Point.
     if let Some(clip) = roots.iter_mut().find(|n| n.path == "Clip") {
         let at = clip.children.iter().position(|n| n.path == "Clip > Identify Sync Point").map_or(clip.children.len(), |i| i + 1);
@@ -752,6 +764,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             v
         }
         "window.edit" => {
+            // Leaving the Waveform window over a stashed session (the round trip): bring it back.
+            if app.engine.waveform_restore_pending() {
+                let _ = app.run("waveform.restore", json!({}));
+            }
             app.ui.window = MainWindow::Edit;
             json!({"window": "edit"})
         }

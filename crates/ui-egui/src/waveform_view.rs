@@ -145,11 +145,17 @@ fn header_column(app: &mut SoundApp, ui: &mut egui::Ui, r: Rect, doc: &Doc) {
     let p = ui.painter();
     p.rect_filled(r, 0.0, t.panel_bg);
     let mut y = r.min.y + 8.0;
-    let back = ui.interact(Rect::from_min_size(pos2(r.min.x + 8.0, y), vec2(96.0, 20.0)), ui.scope_id().with("waveform_back"), Sense::click());
+    let back = ui.interact(Rect::from_min_size(pos2(r.min.x + 8.0, y), vec2(60.0, 20.0)), ui.scope_id().with("waveform_back"), Sense::click());
     p.rect(back.rect, 3.0, t.button_border, Stroke::new(1.0, t.button_border), egui::StrokeKind::Inside);
-    p.text(back.rect.center(), Align2::CENTER_CENTER, crate::localization::text("◀ Edit Window"), regular(10.0), t.text);
+    p.text(back.rect.center(), Align2::CENTER_CENTER, crate::localization::text("◀ Edit"), regular(10.0), t.text);
     if back.clicked() {
         let _ = app.run("window.edit", json!({}));
+    }
+    let save = ui.interact(Rect::from_min_size(pos2(r.min.x + 72.0, y), vec2(32.0, 20.0)), ui.scope_id().with("waveform_save"), Sense::click());
+    p.rect(save.rect, 3.0, t.button_border, Stroke::new(1.0, t.button_border), egui::StrokeKind::Inside);
+    p.text(save.rect.center(), Align2::CENTER_CENTER, crate::localization::text("Save"), regular(10.0), t.text);
+    if save.clicked() {
+        let _ = app.run("waveform.save", json!({}));
     }
     y += 28.0;
     p.text(pos2(r.min.x + 8.0, y), Align2::LEFT_TOP, &doc.name, crate::theme::bold(12.0), t.text);
