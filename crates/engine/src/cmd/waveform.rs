@@ -5,11 +5,17 @@
 //! audio track and one clip at zero. Every edit is therefore an ordinary
 //! engine command: undo, scripting, MCP control and playback work unchanged.
 //! Saving writes the rendered session back to the original file (Phase 5).
+//!
+//! The scratch session runs in Shuffle mode, so the engine's own range
+//! commands give the destructive semantics single-file editors expect: Cut and
+//! Clear close the gap, Paste inserts with displacement, and Separate + Fades
+//! work on the selection edges. `waveform.process` bakes selection-level
+//! sample edits (gain, silence, reverse) into a new source.
 
-use super::{CommandSpec, always, bad, str_param};
+use super::{CommandSpec, always, bad, has_selection, str_param};
 use crate::{Engine, Result, cmd};
-use serde_json::Value;
-use soundcraft_model::{ChannelFormat, Session, TrackKind};
+use serde_json::{Value, json};
+use soundcraft_model::{ChannelFormat, ClipContent, EditMode, FileFormat, Session, TrackKind};
 use soundcraft_time::SampleRate;
 
 /// The session flag that marks a Waveform-window scratch document.
@@ -23,15 +29,26 @@ const MAX_SPP: f64 = 1_048_576.0;
 const FIT_WIDTH: f64 = 1400.0;
 
 pub fn specs() -> Vec<CommandSpec> {
-    vec![cmd!(
-        noundo "waveform.open",
-        "Open Waveform...",
-        ["File"],
-        Some("Cmd+Shift+O"),
-        "{path}",
-        always,
-        open_waveform
-    )]
+    vec![
+        cmd!(
+            noundo "waveform.open",
+            "Open Waveform...",
+            ["File"],
+            Some("Cmd+Shift+O"),
+            "{path}",
+            always,
+            open_waveform
+        ),
+        cmd!(
+            "waveform.process",
+            "Process Selection",
+            [],
+            None,
+            "{process: gain|silence|reverse, db?: gain amount in dB (gain only)}",
+            has_selection,
+            process_selection
+        ),
+    ]
 }
 
 /// Whether the current session is a Waveform-window scratch document.
@@ -54,10 +71,112 @@ fn open_waveform(e: &mut Engine, p: &Value) -> Result<Value> {
     crate::no_input::assign_first_input(e.session_mut(), track);
     let bytes = crate::io::read_file(&path)?;
     let placed = crate::io::import_audio_bytes(e, &name, &bytes, Some(&path), Some(track), 0)?;
+    // Destructive-editing semantics: the engine's range commands (Cut, Clear, Paste, Separate)
+    // close gaps and displace material in Shuffle mode, and the track is selected so
+    // shortcut-driven commands with `{}` params find it.
+    let s = e.session_mut();
+    s.edit.edit_mode = EditMode::Shuffle;
+    s.edit.selected_tracks = vec![track];
     // Fit the whole file into the window: one clip width over the default view width.
     let len = e.session().content_end();
     let z = e.zoom_mut();
     z.samples_per_px = (len as f64 / FIT_WIDTH).clamp(MIN_SPP, MAX_SPP);
     z.scroll = 0;
     Ok(placed)
+}
+
+/// Bake a selection-level edit into new source audio: gain (dB), silence or reverse,
+/// applied only to the samples inside the selection on the Waveform document's track.
+fn process_selection(e: &mut Engine, p: &Value) -> Result<Value> {
+    let process = str_param(p, "process").ok_or_else(|| bad("waveform.process", "`process` required"))?.to_string();
+    let db = f64_or(p, "db", 0.0).clamp(-120.0, 120.0) as f32;
+    let gain = 10f32.powf(db / 20.0);
+    let tracks = super::tracks_required(e, "waveform.process", p)?;
+    let sel = e.session().edit.selection;
+    if sel.is_empty() {
+        return Err(bad("waveform.process", "selection is empty"));
+    }
+    let sr = e.session().sample_rate;
+    let mut done = 0;
+    for t in &tracks {
+        // Clips overlapping the selection, with their overlap in clip-relative samples.
+        let overlaps: Vec<(u64, i64, i64)> = {
+            let s = e.session();
+            let Some(track) = s.track(*t) else { continue };
+            track
+                .clips()
+                .iter()
+                .filter(|c| c.is_audio() && c.start < sel.end && c.start.saturating_add(c.length) > sel.start)
+                .map(|c| (c.id.0, (sel.start - c.start).max(0), (sel.end - c.start).min(c.length)))
+                .collect()
+        };
+        for (id, lo, hi) in overlaps {
+            let (track, clip) = e
+                .session()
+                .find_clip(soundcraft_model::ClipId(id))
+                .map(|(t, c)| (t, c.clone()))
+                .ok_or_else(|| bad("waveform.process", "clip not found"))?;
+            // Render a copy without fades and gain, as AudioSuite does, so the edit bakes pure audio.
+            let mut tmp = e.session().clone();
+            if let Some(c) = tmp.find_clip_mut(soundcraft_model::ClipId(id)) {
+                c.fade_in = Default::default();
+                c.fade_out = Default::default();
+                c.gain_db = 0.0;
+                c.gain_env.clear();
+            }
+            let render_session = if let Some(pl) = tmp.track_mut(track).and_then(|t| t.playlist_mut()) {
+                pl.clips.retain(|c| c.id == soundcraft_model::ClipId(id));
+                &tmp
+            } else {
+                e.session()
+            };
+            let mut audio = crate::io::render_track_checked(render_session, track, clip.range(), &clip.name, soundcraft_mix::render_clips)?;
+            let (lo, hi) = (lo.max(0) as usize, hi.max(0) as usize);
+            for ch in &mut audio {
+                let end = hi.min(ch.len());
+                if lo >= end {
+                    continue;
+                }
+                match process.as_str() {
+                    "gain" => {
+                        for s in &mut ch[lo..end] {
+                            *s *= gain
+                        }
+                    }
+                    "silence" => {
+                        for s in &mut ch[lo..end] {
+                            *s = 0.0
+                        }
+                    }
+                    "reverse" => ch[lo..end].reverse(),
+                    _ => return Err(bad("waveform.process", "process must be gain|silence|reverse")),
+                }
+            }
+            let buf = craft_audio::AudioBuffer { sample_rate: sr.hz(), channels: audio };
+            let new_name = format!("{}-{}", clip.name, short_name(&process));
+            let s = e.session_mut();
+            let src = crate::io::add_source(s, &new_name, buf, None, FileFormat::Wav);
+            let mut nc: soundcraft_model::Clip = clip;
+            nc.name = new_name;
+            nc.content = ClipContent::Audio { source: src, offset: 0 };
+            super::more_util::replace_clip(s, track, soundcraft_model::ClipId(id), nc);
+            done += 1;
+        }
+    }
+    Ok(json!({"processed": done, "process": process}))
+}
+
+/// A short name for the process, for the rendered source's file name.
+fn short_name(process: &str) -> String {
+    match process {
+        "gain" => "gain".to_string(),
+        "silence" => "silence".to_string(),
+        "reverse" => "reverse".to_string(),
+        other => other.chars().take(12).collect(),
+    }
+}
+
+/// `p["key"]` as a finite f64, or 0.
+fn f64_or(p: &Value, key: &str, default: f64) -> f64 {
+    p.get(key).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(default)
 }

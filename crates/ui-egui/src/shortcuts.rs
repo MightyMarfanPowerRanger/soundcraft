@@ -201,8 +201,10 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         }
         // Pro Tools' Delete (Backspace on a Mac laptop) is Clear, as Edit › Clear (Cmd+B) is. In the
         // Edit window only (the one actually drawn), and not while the MIDI editor has a valid target
-        // with notes selected: it deletes those.
-        Key::Delete | Key::Backspace if plain && (app.ui.mix_separate || app.ui.window == MainWindow::Edit) => {
+        // with notes selected: it deletes those. The Waveform window clears its selection too.
+        Key::Delete | Key::Backspace
+            if plain && (app.ui.mix_separate || app.ui.window == MainWindow::Edit || app.ui.window == MainWindow::Waveform) =>
+        {
             if crate::panels::midi_editor::target_clip(app).is_none() {
                 // No MIDI target can consume the notes any more: drop the stale selection.
                 app.midi.selected.clear();
