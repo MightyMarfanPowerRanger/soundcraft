@@ -30,6 +30,8 @@ struct Doc {
     clip: Clip,
     audio: Arc<SourceAudio>,
     sample_rate: u32,
+    /// The scratch session's one audio track (for `edit.select`).
+    track: u64,
 }
 
 fn doc(app: &SoundApp) -> Option<Doc> {
@@ -38,7 +40,7 @@ fn doc(app: &SoundApp) -> Option<Doc> {
     let clip = track.clips().first()?.clone();
     let ClipContent::Audio { source, .. } = &clip.content else { return None };
     let audio = s.pool.get(*source)?.clone();
-    Some(Doc { name: s.name.clone(), clip, audio, sample_rate: s.sample_rate.hz() })
+    Some(Doc { name: s.name.clone(), clip, audio, sample_rate: s.sample_rate.hz(), track: track.id.0 })
 }
 
 fn central(app: &mut SoundApp, ui: &mut egui::Ui) {
@@ -56,7 +58,7 @@ fn central(app: &mut SoundApp, ui: &mut egui::Ui) {
     let header = Rect::from_min_max(full.min, pos2(full.min.x + COLUMN_W, full.max.y));
     header_column(app, ui, header, &doc);
 
-    // Draw: ruler, waveform, playhead.
+    // Draw: ruler, waveform, selection, playhead.
     let playhead_at = app.position();
     {
         let s = app.engine.session();
@@ -71,6 +73,7 @@ fn central(app: &mut SoundApp, ui: &mut egui::Ui) {
             body,
             wave,
         );
+        draw_selection(ui, s, tl, ruler, lane, t.accent);
         let x = x_of(s, tl, playhead_at);
         if x >= ruler.min.x && x <= lane.max.x {
             ui.painter().line_segment([pos2(x, ruler.min.y), pos2(x, lane.max.y)], Stroke::new(1.0, t.accent));
@@ -78,10 +81,37 @@ fn central(app: &mut SoundApp, ui: &mut egui::Ui) {
         }
     }
 
-    // Interactions: click/drag seeks; wheel scrolls; cmd-wheel zooms at the pointer.
+    // Interactions: click seeks; drag selects (shift: snap to zero crossings); wheel scrolls;
+    // cmd-wheel zooms at the pointer.
     let timeline = ruler.union(lane);
     let resp = ui.interact(timeline, ui.scope_id().with("waveform_timeline"), Sense::click_and_drag());
-    if (resp.clicked() || resp.dragged())
+    let anchor_key = ui.scope_id().with("waveform_sel_anchor");
+    if resp.drag_started()
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        let at = sample_at(app.engine.session(), tl, p.x).max(0);
+        ui.ctx().memory_mut(|m| m.data.insert_temp(anchor_key, at));
+    }
+    if resp.dragged()
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        let s = app.engine.session();
+        let at = sample_at(s, tl, p.x).max(0);
+        let shift = ui.ctx().input(|i| i.modifiers.shift);
+        let anchor = ui.ctx().memory(|m| m.data.get_temp::<Samples>(anchor_key)).unwrap_or(at);
+        let (mut start, mut end) = (anchor.min(at), anchor.max(at));
+        if shift && start != end {
+            let spp = s.edit.zoom.samples_per_px;
+            let window = ((spp * 10.0) as Samples + 32).max(2);
+            start = snap_to_zero_crossing(&doc.audio, start, window);
+            end = snap_to_zero_crossing(&doc.audio, end, window);
+        }
+        let _ = app.run("edit.select", json!({"tracks": [doc.track], "start": start, "end": end}));
+    }
+    if resp.drag_stopped() {
+        ui.ctx().memory_mut(|m| m.data.remove::<Samples>(anchor_key));
+    }
+    if resp.clicked()
         && let Some(p) = resp.interact_pointer_pos()
     {
         let at = sample_at(app.engine.session(), tl, p.x).max(0);
@@ -123,10 +153,51 @@ fn header_column(app: &mut SoundApp, ui: &egui::Ui, r: Rect, doc: &Doc) {
     let info = crate::localization::text(&info);
     p.text(pos2(r.min.x + 8.0, y), Align2::LEFT_TOP, info, mono(9.5), t.text_dim);
     y += 28.0;
-    for line in ["drag: seek", "wheel: scroll", "cmd+wheel: zoom", "cmd+]: zoom in", "cmd+[: zoom out"] {
+    for line in ["drag: select", "shift+drag: zero crossing", "click: seek", "wheel: scroll", "cmd+wheel: zoom"] {
         p.text(pos2(r.min.x + 8.0, y), Align2::LEFT_TOP, crate::localization::text(line), mono(9.0), t.text_dim);
         y += 13.0;
     }
+}
+
+/// The edit selection over the waveform: translucent fill, marker strip in the ruler, edge lines.
+fn draw_selection(ui: &egui::Ui, s: &Session, tl: Rect, ruler: Rect, lane: Rect, accent: egui::Color32) {
+    let sel = s.edit.selection;
+    if sel.is_empty() {
+        return;
+    }
+    let (x0, x1) = (x_of(s, tl, sel.start).max(tl.min.x), x_of(s, tl, sel.end).min(tl.max.x));
+    if x1 <= x0 {
+        return;
+    }
+    let p = ui.painter();
+    p.rect_filled(Rect::from_min_max(pos2(x0, lane.min.y), pos2(x1, lane.max.y)), 0.0, accent.gamma_multiply(0.16));
+    p.rect_filled(Rect::from_min_max(pos2(x0, ruler.min.y + 2.0), pos2(x1, ruler.max.y - 2.0)), 2.0, accent);
+    for x in [x0, x1] {
+        p.line_segment([pos2(x, ruler.min.y), pos2(x, lane.max.y)], Stroke::new(1.0, accent));
+    }
+}
+
+/// The sample nearest to `at` where the waveform crosses zero, within `window` samples.
+/// Works on the first channel; returns `at` unchanged when the audio is streamed or flat.
+fn snap_to_zero_crossing(audio: &SourceAudio, at: Samples, window: Samples) -> Samples {
+    let Some(ch0) = audio.buffer.channels.first() else { return at };
+    let len = ch0.len() as Samples;
+    if len < 2 {
+        return at;
+    }
+    let lo = (at - window).max(0);
+    let hi = (at + window).min(len - 2);
+    let mut best: Option<(Samples, Samples)> = None;
+    for i in lo..=hi {
+        let (a, b) = (ch0[i as usize], ch0[(i + 1) as usize]);
+        if (a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0) {
+            let d = (i - at).abs();
+            if best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, i));
+            }
+        }
+    }
+    best.map_or(at, |(_, i)| i + 1)
 }
 
 /// The time ruler over the waveform: ticks at a 1/2/5×10ⁿ step that keeps labels readable.
@@ -166,12 +237,64 @@ fn status_bar(app: &mut SoundApp, ui: &egui::Ui) {
     p.rect_filled(r, 0.0, t.toolbar_bg);
     let s = app.engine.session();
     let pos = app.position();
-    let text = format!(
+    let mut text = format!(
         "{} · {} / {} · 1 px = {:.1} samples",
         s.name,
         s.format_position(pos, TimeFormat::MinSecs),
         s.format_position(s.content_end(), TimeFormat::MinSecs),
         s.edit.zoom.samples_per_px
     );
+    let sel = s.edit.selection;
+    if !sel.is_empty() {
+        text.push_str(&format!(
+            " · Sel {}–{} ({})",
+            s.format_position(sel.start, TimeFormat::MinSecs),
+            s.format_position(sel.end, TimeFormat::MinSecs),
+            s.format_position(sel.len(), TimeFormat::MinSecs)
+        ));
+    }
     p.text(pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, text, mono(9.5), t.text_dim);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::snap_to_zero_crossing;
+    use soundcraft_model::SourceAudio;
+
+    /// A 1 kHz sine at 48 kHz: one cycle every 48 samples, crossings every 24.
+    fn sine(frames: usize) -> SourceAudio {
+        let mut b = craft_audio::AudioBuffer::new(48_000, 1, frames);
+        for (i, s) in b.channels[0].iter_mut().enumerate() {
+            *s = (std::f32::consts::TAU * i as f32 / 48.0).sin();
+        }
+        SourceAudio::new(b)
+    }
+
+    #[test]
+    fn snaps_to_the_nearest_zero_crossing() {
+        let audio = sine(1000);
+        // Crossings sit at pairs (23,24), (47,48), ... Nearest to 50 is (47,48) -> 48.
+        assert_eq!(snap_to_zero_crossing(&audio, 50, 20), 48);
+        assert_eq!(snap_to_zero_crossing(&audio, 47, 20), 48);
+    }
+
+    #[test]
+    fn leaves_the_edge_alone_without_a_crossing() {
+        let audio = sine(1000);
+        // First crossing pair is (23,24); the window reaches it, so it snaps.
+        assert_eq!(snap_to_zero_crossing(&audio, 30, 10), 24);
+        // A window too small to reach a crossing returns the sample unchanged.
+        assert_eq!(snap_to_zero_crossing(&audio, 30, 5), 30);
+    }
+
+    #[test]
+    fn flat_or_missing_audio_does_not_move() {
+        let mut b = craft_audio::AudioBuffer::new(48_000, 1, 100);
+        for s in &mut b.channels[0] {
+            *s = 0.5;
+        }
+        assert_eq!(snap_to_zero_crossing(&SourceAudio::new(b), 40, 100), 40);
+        let empty = SourceAudio::new(craft_audio::AudioBuffer::new(48_000, 0, 0));
+        assert_eq!(snap_to_zero_crossing(&empty, 40, 100), 40);
+    }
 }
