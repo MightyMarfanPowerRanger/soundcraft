@@ -15,7 +15,7 @@
 use super::{CommandSpec, always, bad, has_selection, str_param};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{ChannelFormat, ClipContent, EditMode, FileFormat, Session, TrackKind};
+use soundcraft_model::{ChannelFormat, Clip, ClipContent, EditMode, FileFormat, Session, TrackKind};
 use soundcraft_time::SampleRate;
 
 /// The session flag that marks a Waveform-window scratch document.
@@ -47,6 +47,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{process: gain|silence|reverse, db?: gain amount in dB (gain only)}",
             has_selection,
             process_selection
+        ),
+        cmd!(
+            "waveform.commit_preview",
+            "Commit Preview",
+            [],
+            None,
+            "{slot?: insert slot holding the preview plugin (default 0)}",
+            has_selection,
+            commit_preview
         ),
     ]
 }
@@ -179,4 +188,41 @@ fn short_name(process: &str) -> String {
 /// `p["key"]` as a finite f64, or 0.
 fn f64_or(p: &Value, key: &str, default: f64) -> f64 {
     p.get(key).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(default)
+}
+
+/// Bake the preview insert into the selection: render the track strip (clips through the
+/// insert, pre-fader) over the selection, replace the selection with the rendered clip, and
+/// remove the preview insert. One undo step for the whole commit.
+fn commit_preview(e: &mut Engine, p: &Value) -> Result<Value> {
+    let sel = e.session().edit.selection;
+    if sel.is_empty() {
+        return Err(bad("waveform.commit_preview", "selection is empty"));
+    }
+    let slot = p.get("slot").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let track = *e.session().edit.selected_tracks.first().ok_or_else(|| bad("waveform.commit_preview", "select the Waveform track first"))?;
+    let plugin = {
+        let s = e.session();
+        s.track(track)
+            .and_then(|t| t.mixer.inserts.get(slot))
+            .and_then(Option::as_ref)
+            .map(|ins| ins.plugin.clone())
+            .ok_or_else(|| bad("waveform.commit_preview", "no preview insert in that slot"))?
+    };
+    let name = e.session().track(track).map_or("preview".to_string(), |t| format!("{}-{}", t.name, plugin));
+    // The track strip pre-fader: clips, inserts, plugin automation, no fader or pan.
+    let audio = soundcraft_mix::render_track_pre_fader(e.session(), track, sel);
+    let frames = audio.first().map_or(0, Vec::len);
+    if frames == 0 || audio.iter().any(|ch| ch.len() as i64 != sel.len()) {
+        return Err(bad("waveform.commit_preview", "the preview rendered nothing for the selection"));
+    }
+    let s = e.session_mut();
+    let src = crate::io::add_source(s, &name, craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio }, None, FileFormat::Wav);
+    let cid = s.new_clip_id();
+    crate::edit::place_clip(s, track, Clip::audio(cid, name, src, 0, sel.start, sel.len()));
+    if let Some(tr) = s.track_mut(track)
+        && let Some(ins) = tr.mixer.inserts.get_mut(slot)
+    {
+        *ins = None;
+    }
+    Ok(json!({"rendered": frames, "plugin": plugin}))
 }

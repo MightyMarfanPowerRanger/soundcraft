@@ -9,7 +9,7 @@ use crate::SoundApp;
 use crate::edit_window::{COLUMN_W, RULER_H, sample_at, x_of};
 use crate::theme::{Tokens, mono, regular};
 use egui::{Align2, Pos2, Rect, Sense, Stroke, pos2, vec2};
-use serde_json::json;
+use serde_json::{Value, json};
 use soundcraft_model::{Clip, ClipContent, Session, SourceAudio, TrackKind};
 use soundcraft_time::{Samples, TimeFormat};
 
@@ -140,7 +140,7 @@ fn central(app: &mut SoundApp, ui: &mut egui::Ui) {
 }
 
 /// The left column: file identity and the way back to the Edit window.
-fn header_column(app: &mut SoundApp, ui: &egui::Ui, r: Rect, doc: &Doc) {
+fn header_column(app: &mut SoundApp, ui: &mut egui::Ui, r: Rect, doc: &Doc) {
     let t = Tokens::current();
     let p = ui.painter();
     p.rect_filled(r, 0.0, t.panel_bg);
@@ -219,6 +219,107 @@ fn header_column(app: &mut SoundApp, ui: &egui::Ui, r: Rect, doc: &Doc) {
         }
         y += 21.0;
     }
+    y += 10.0;
+    p.text(pos2(r.min.x + 8.0, y), Align2::LEFT_TOP, crate::localization::text("EFFECTS"), crate::theme::bold(9.5), t.text_dim);
+    y += 14.0;
+    let fx = Rect::from_min_max(pos2(r.min.x + 4.0, y), pos2(r.max.x - 4.0, r.max.y - 4.0));
+    ui.put(fx, |ui: &mut egui::Ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        egui::ScrollArea::vertical().id_salt("wf_fx_scroll").show(ui, |ui| fx_section(app, ui, doc));
+        ui.allocate_rect(fx, Sense::hover())
+    });
+}
+
+/// The preview panel: pick a built-in plugin, hear it live on the track while the selection
+/// loops, adjust its parameters, then Apply to bake it into the selection (or Remove to drop it).
+fn fx_section(app: &mut SoundApp, ui: &mut egui::Ui, doc: &Doc) {
+    // The built-in plugin list, fetched once and cached in egui temp memory.
+    let plugins_key = ui.scope_id().with("wf_fx_plugins");
+    let plugins: Vec<(String, String)> = ui.ctx().memory(|m| m.data.get_temp(plugins_key)).unwrap_or_else(|| {
+        let list = app
+            .run("engine.plugins", json!({}))
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| {
+                let id = p.get("id")?.as_str()?.to_string();
+                let name = p.get("name")?.as_str()?.to_string();
+                (!p.get("instrument").and_then(Value::as_bool).unwrap_or(false)).then_some((id, name))
+            })
+            .collect::<Vec<_>>();
+        ui.ctx().memory_mut(|m| m.data.insert_temp(plugins_key, list.clone()));
+        list
+    });
+    let preview: Option<(String, bool, Vec<(String, f32)>)> = {
+        let s = app.engine.session();
+        s.tracks
+            .iter()
+            .find(|t| t.id.0 == doc.track)
+            .and_then(|t| t.mixer.inserts.first())
+            .and_then(Option::as_ref)
+            .map(|ins| (ins.plugin.clone(), ins.bypass, ins.params.iter().map(|(k, v)| (k.clone(), *v)).collect()))
+    };
+    let chosen_key = ui.scope_id().with("wf_fx_chosen");
+    let mut chosen: Option<String> = ui.ctx().memory(|m| m.data.get_temp(chosen_key)).flatten();
+    let current = preview.as_ref().map(|(p, _, _)| p.clone());
+    let shown = chosen.clone().or_else(|| current.clone()).unwrap_or_default();
+    let mut pick: Option<String> = None;
+    egui::ComboBox::from_id_salt("wf_fx_picker")
+        .selected_text(if shown.is_empty() { "Choose effect…".to_string() } else { shown.clone() })
+        .width(96.0)
+        .show_ui(ui, |ui| {
+            for (id, name) in &plugins {
+                if ui.selectable_label(chosen.as_ref() == Some(id), name).clicked() {
+                    pick = Some(id.clone());
+                }
+            }
+        });
+    if let Some(id) = pick {
+        chosen = Some(id.clone());
+        ui.ctx().memory_mut(|m| m.data.insert_temp(chosen_key, Some(id.clone())));
+        let _ = app.run("mix.insert", json!({"track": doc.track, "slot": 0, "plugin": id}));
+        return;
+    }
+    let Some((plugin, bypass, params)) = preview else {
+        if chosen.is_some() {
+            // The picker holds a choice the session lost (e.g. after Apply): offer it again.
+            if ui.button("Preview").clicked() {
+                let id = chosen.clone().unwrap_or_default();
+                let _ = app.run("mix.insert", json!({"track": doc.track, "slot": 0, "plugin": id}));
+            }
+        }
+        return;
+    };
+    let mut changes: Vec<(String, f32)> = Vec::new();
+    if let Some(info) = soundcraft_dsp::plugin_info(&plugin) {
+        for p in info.params {
+            let v = params.iter().find(|(k, _)| *k == p.id).map_or(p.default, |(_, v)| *v);
+            let mut wide = v as f64;
+            let resp = crate::widgets::FineSlider::new(&mut wide, p.min as f64..=p.max as f64)
+                .text(p.name)
+                .show_value(true)
+                .default_value(p.default as f64)
+                .show(ui);
+            if resp.changed() {
+                changes.push((p.id.to_string(), wide as f32));
+            }
+        }
+    }
+    for (param, value) in changes {
+        let _ = app.run("mix.insert_param", json!({"track": doc.track, "slot": 0, "param": param, "value": value}));
+    }
+    ui.horizontal(|ui| {
+        if ui.button(if bypass { "Unbypass" } else { "Bypass" }).clicked() {
+            let _ = app.run("mix.insert_bypass", json!({"track": doc.track, "slot": 0}));
+        }
+        if ui.button("Apply").clicked() {
+            let _ = app.run("waveform.commit_preview", json!({}));
+        }
+        if ui.button("Remove").clicked() {
+            let _ = app.run("mix.insert_remove", json!({"track": doc.track, "slot": 0}));
+        }
+    });
 }
 
 /// Apply a fade at one selection edge: separate the clip at both edges, then fade the middle
